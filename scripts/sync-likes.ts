@@ -11,9 +11,11 @@
  *   npx tsx scripts/sync-likes.ts --username <handle> --no-post   # JSON ファイル保存のみ (同期地点は進めない)
  *   npx tsx scripts/sync-likes.ts --username <handle> --login     # セッション再取得
  *   npx tsx scripts/sync-likes.ts --username <handle> --headed    # ブラウザを表示して実行
+ *   npx tsx scripts/sync-likes.ts --username <handle> --cdp-url http://127.0.0.1:9222 --no-post
+ *                                                                 # 起動済みの Chrome へ CDP で接続して実行 (#4472)
  */
 
-import { chromium, type Page } from 'playwright'
+import { chromium, type Browser, type BrowserContext, type Page } from 'playwright'
 import { existsSync, readFileSync, writeFileSync as fsWriteFileSync, mkdirSync } from 'fs'
 import { resolve, dirname } from 'path'
 import { fileURLToPath } from 'url'
@@ -67,6 +69,7 @@ function parseArgs() {
   let forceLogin = false
   let init = false
   let headed = false
+  let cdpUrl = ''
 
   for (let i = 0; i < args.length; i++) {
     switch (args[i]) {
@@ -86,6 +89,9 @@ function parseArgs() {
       case '--headed':
         headed = true
         break
+      case '--cdp-url':
+        cdpUrl = args[++i] ?? ''
+        break
     }
   }
 
@@ -98,11 +104,18 @@ function parseArgs() {
     console.error('  --no-post                 Siftly に POST せず JSON ファイルに保存 (同期地点は進めない)')
     console.error('  --login                   セッションを再取得')
     console.error('  --headed                  ブラウザを表示して実行 (既定は headless)')
+    console.error('  --cdp-url <url>           起動済みの Chrome へ CDP で接続する (例: http://127.0.0.1:9222)')
+    process.exit(1)
+  }
+
+  // 起動済みの Chrome のログインは人が noVNC などで済ませる前提なので、ログインフローは持たない (#4472)
+  if (cdpUrl && forceLogin) {
+    console.error('❌ --cdp-url と --login は併用できません。接続先の Chrome で直接 x.com にログインしてください。')
     process.exit(1)
   }
 
   username = username.replace(/^@/, '')
-  return { username, noPost, forceLogin, init, headed }
+  return { username, noPost, forceLogin, init, headed, cdpUrl }
 }
 
 // ── Helpers ──
@@ -328,9 +341,9 @@ async function postToSiftly(data: { bookmarks: unknown[]; source: string }): Pro
 // ── Main ──
 
 async function main() {
-  const { username, noPost, forceLogin, init, headed } = parseArgs()
+  const { username, noPost, forceLogin, init, headed, cdpUrl } = parseArgs()
 
-  if (!existsSync(CHROME_CANARY)) {
+  if (!cdpUrl && !existsSync(CHROME_CANARY)) {
     console.error('❌ Google Chrome Canary が見つかりません。')
     console.error('   https://www.google.com/chrome/canary/ からインストールしてください。')
     process.exit(1)
@@ -346,11 +359,11 @@ async function main() {
     }
   }
 
-  const needLogin = forceLogin || !hasSession()
+  const needLogin = !cdpUrl && (forceLogin || !hasSession())
   // ログイン時は人が x.com を操作するので必ず表示する。それ以外は --headed のときだけ表示。
   // executablePath 指定時の headless は chromium-headless-shell ではなく Chrome 実体の
   // --headless (new headless) になるので、cookie を持つ canary-profile をそのまま使える。
-  const headless = !needLogin && !headed
+  const headless = !cdpUrl && !needLogin && !headed
 
   if (needLogin) {
     console.log('🔐 Chrome Canary でログインしてください (初回のみ)')
@@ -368,21 +381,53 @@ async function main() {
       process.exit(1)
     }
   }
-  console.log(`🚀 Chrome Canary で ${username} のいいね履歴をキャプチャ`)
-
-  // launchPersistentContext: セッション (cookies等) が PROFILE_DIR に永続保存される
-  const context = await chromium.launchPersistentContext(PROFILE_DIR, {
-    executablePath: CHROME_CANARY,
-    headless,
-    args: [
-      '--disable-blink-features=AutomationControlled',
-    ],
-    viewport: { width: 1280, height: 900 },
-    // headed (--headed / --login) では Chrome 本来の UA のままにする
-    ...(headless ? { userAgent: canaryUserAgent() } : {}),
-  })
+  let browser: Browser | null = null
+  let context: BrowserContext
+  if (cdpUrl) {
+    // 起動済みの Chrome のデフォルトの context がログイン状態を持つ。viewport / userAgent / args は
+    // 起動済みの Chrome には渡せないので指定しない (#4472)
+    console.log(`🚀 ${cdpUrl} の Chrome で ${username} のいいね履歴をキャプチャ`)
+    browser = await chromium.connectOverCDP(cdpUrl)
+    const defaultContext = browser.contexts()[0]
+    if (!defaultContext) {
+      console.error(`❌ ${cdpUrl} の Chrome にデフォルトの context がありません。`)
+      await browser.close()
+      process.exit(1)
+    }
+    context = defaultContext
+  } else {
+    console.log(`🚀 Chrome Canary で ${username} のいいね履歴をキャプチャ`)
+    // launchPersistentContext: セッション (cookies等) が PROFILE_DIR に永続保存される
+    context = await chromium.launchPersistentContext(PROFILE_DIR, {
+      executablePath: CHROME_CANARY,
+      headless,
+      args: [
+        '--disable-blink-features=AutomationControlled',
+      ],
+      viewport: { width: 1280, height: 900 },
+      // headed (--headed / --login) では Chrome 本来の UA のままにする
+      ...(headless ? { userAgent: canaryUserAgent() } : {}),
+    })
+  }
 
   const page = await context.newPage()
+
+  // CDP 接続では、process.exit で抜ける前に自分が開いたタブを閉じて接続を切る。デフォルトの context には
+  // 人や他のセッションのタブがあるので context.close() は呼ばない。browser.close() は接続して得た browser に
+  // 対しては切断だけで、Chrome 本体は終了しない。接続を保持したままだと container が停止しない (#4472)
+  async function releaseCdp(): Promise<void> {
+    if (!browser) return
+    await page.close().catch(() => {})
+    await browser.close().catch(() => {})
+    browser = null
+  }
+  async function exitWith(code: number): Promise<never> {
+    await releaseCdp()
+    process.exit(code)
+  }
+  const reloginHint = cdpUrl
+    ? 'noVNC (https://appserver.penguin-anoles.ts.net:8767/) で接続先の Chrome から x.com にログインしてください'
+    : `./scripts/run-sync.sh --username ${username} --login で再ログインしてください`
 
   try {
     if (needLogin) {
@@ -395,8 +440,8 @@ async function main() {
     // 弾かれるので、後段の page.url() 判定では検知できない。goto の前に auth_token cookie で判定する (#4213)
     const cookies = await context.cookies('https://x.com')
     if (!cookies.some((c) => c.name === 'auth_token')) {
-      console.error(`❌ x.com のセッションが切れています (auth_token cookie が無い)。./scripts/run-sync.sh --username ${username} --login で再ログインしてください。`)
-      process.exit(1)
+      console.error(`❌ x.com のセッションが切れています (auth_token cookie が無い)。${reloginHint}。`)
+      await exitWith(1)
     }
 
     // ページ読み込み前にインターセプトスクリプトを仕込む
@@ -418,10 +463,16 @@ async function main() {
     try {
       response = await page.goto(likesUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 })
     } catch (err) {
-      if (err instanceof Error && err.message.includes('ERR_HTTP_RESPONSE_CODE_FAILURE')) exitForbidden()
+      if (err instanceof Error && err.message.includes('ERR_HTTP_RESPONSE_CODE_FAILURE')) {
+        await releaseCdp()
+        exitForbidden()
+      }
       throw err
     }
-    if (response?.status() === 403) exitForbidden()
+    if (response?.status() === 403) {
+      await releaseCdp()
+      exitForbidden()
+    }
 
     await page.waitForTimeout(3000)
 
@@ -429,8 +480,8 @@ async function main() {
     // ログイン済みでも自分のいいね一覧は /i/history/likes へリダイレクトされる (2026-11-12 に確認)
     const likesPaths = [`/${username}/likes`.toLowerCase(), '/i/history/likes']
     if (!likesPaths.includes(new URL(page.url()).pathname.toLowerCase())) {
-      console.error(`❌ x.com のセッションが切れています (${page.url()} へリダイレクトされました)。./scripts/run-sync.sh --username ${username} --login で再ログインしてください。`)
-      process.exit(1)
+      console.error(`❌ x.com のセッションが切れています (${page.url()} へリダイレクトされました)。${reloginHint}。`)
+      await exitWith(1)
     }
 
     if (init) {
@@ -439,7 +490,7 @@ async function main() {
       if (tweets.length === 0) {
         console.log('⚠️  いいねが見つかりませんでした。')
         if (headless) console.log('   headless 実行を x.com が弾いている可能性があります。--headed で再実行してください。')
-        process.exit(0)
+        await exitWith(0)
       }
       saveSyncState(username, tweets[0].id)
       console.log(`✅ 同期地点を保存: ${tweets[0].id} (${tweets[0].timestamp})`)
@@ -478,8 +529,12 @@ async function main() {
     saveSyncState(username, tweets[0].id)
     console.log(`💾 同期地点を更新: ${tweets[0].id}`)
   } finally {
-    await page.close()
-    await context.close()
+    if (browser) {
+      await releaseCdp()
+    } else {
+      await page.close()
+      await context.close()
+    }
   }
 }
 
