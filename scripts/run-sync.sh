@@ -2,13 +2,15 @@
 set -euo pipefail
 
 # dev サーバー起動 + sync-likes 実行のラッパースクリプト
-# Usage: ./scripts/run-sync.sh -u <username> [sync-likes options...]
+# appserver の Dagu DAG `siftly-sync-x-likes` から日次で起動される (#4512)。
+# サーバは常駐させず、sync の実行中だけ起動して終了時に止める。
+# Usage: PORT=3010 ./scripts/run-sync.sh -u <username> --cdp-url http://127.0.0.1:9222 [sync-likes options...]
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$PROJECT_ROOT"
 
-# 案内行は既定で黙る。local-day-end.sh から日次で叩く都合、成功時に読みたいのは
+# 案内行は既定で黙る。日次で叩く都合、成功時に読みたいのは
 # sync-likes の取得件数と import 結果だけなので (#2489)。RUN_SYNC_VERBOSE=1 で従来どおり出す。
 # エラー行は verbose によらず stderr へ出し続ける。
 log() {
@@ -16,20 +18,11 @@ log() {
   return 0
 }
 
-# .nvmrc の Node バージョンに揃える。
-# better-sqlite3 などネイティブモジュールは ABI が Node メジャーに紐づくため、
-# install 時と実行時で Node が違うと NODE_MODULE_VERSION 不整合で /api/import が 500 になる (#813)。
-if [ -s "$HOME/.nvm/nvm.sh" ]; then
-  # shellcheck disable=SC1091
-  \. "$HOME/.nvm/nvm.sh" >/dev/null
-  if ! nvm use >/dev/null 2>&1; then
-    echo "[run-sync] エラー: .nvmrc ($(cat .nvmrc 2>/dev/null)) の Node が未インストールです。'nvm install' を実行してください。" >&2
-    exit 1
-  fi
-fi
-
-PORT=3000
-HEALTH_URL="http://localhost:${PORT}/api/stats"
+# appserver の 3000 番は serve が使っているので、DAG から PORT を渡す (#4512)
+PORT="${PORT:-3000}"
+HEALTH_URL="http://127.0.0.1:${PORT}/api/stats"
+# sync-likes.ts は SIFTLY_URL で import 先を決める
+export SIFTLY_URL="${SIFTLY_URL:-http://127.0.0.1:${PORT}}"
 MAX_WAIT=60
 STARTED_SERVER=false
 SERVER_PID=""
@@ -44,20 +37,20 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# ポート3000が使用中か確認
-if curl -s -o /dev/null "$HEALTH_URL" 2>/dev/null; then
+# Siftly が起動済みか確認。-f で 404 / 500 を未起動扱いにし、別サービスを誤認しない (#4512)
+if curl -sf -o /dev/null "$HEALTH_URL" 2>/dev/null; then
   log "dev サーバーは既に起動中です"
 else
   log "dev サーバーを起動します (log: $DEV_LOG)..."
   : > "$DEV_LOG"
-  node_modules/.bin/next dev --port "$PORT" >> "$DEV_LOG" 2>&1 &
+  node_modules/.bin/next dev --hostname 127.0.0.1 --port "$PORT" >> "$DEV_LOG" 2>&1 &
   SERVER_PID=$!
   STARTED_SERVER=true
 
   # 起動完了をポーリングで待機
   elapsed=0
   while [ $elapsed -lt $MAX_WAIT ]; do
-    if curl -s -o /dev/null "$HEALTH_URL" 2>/dev/null; then
+    if curl -sf -o /dev/null "$HEALTH_URL" 2>/dev/null; then
       log "dev サーバーが起動しました (${elapsed}秒)"
       break
     fi

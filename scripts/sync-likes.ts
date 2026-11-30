@@ -13,6 +13,9 @@
  *   npx tsx scripts/sync-likes.ts --username <handle> --headed    # ブラウザを表示して実行
  *   npx tsx scripts/sync-likes.ts --username <handle> --cdp-url http://127.0.0.1:9222 --no-post
  *                                                                 # 起動済みの Chrome へ CDP で接続して実行 (#4472)
+ *
+ * 日次実行は appserver の Dagu DAG `siftly-sync-x-likes` が scripts/run-sync.sh 経由で
+ * --cdp-url 付きで起動する (#4512)
  */
 
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright'
