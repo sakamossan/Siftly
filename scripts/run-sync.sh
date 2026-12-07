@@ -59,7 +59,10 @@ else
   done
 
   if [ $elapsed -ge $MAX_WAIT ]; then
-    echo "[run-sync] エラー: dev サーバーの起動がタイムアウトしました (${MAX_WAIT}秒)" >&2
+    echo "[run-sync] エラー: dev サーバーの起動がタイムアウトしました (${MAX_WAIT}秒)。dev サーバーログの末尾 50 行:" >&2
+    echo "----- $DEV_LOG -----" >&2
+    tail -n 50 "$DEV_LOG" >&2
+    echo "--------------------" >&2
     exit 1
   fi
 fi
